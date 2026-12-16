@@ -66,13 +66,11 @@ Output (under <output_dir>)
 ------
     <protein>/<GO_id>/sequence_analysis.png        : per-GO-term calibration (top row) and the
                                                      per-residue attribution curves (both branches).
-    <protein>/<GO_id>/kernel_distmap.png           : distogram-level attribution and top kernel windows.
     <protein>/<GO_id>/structure_analysis.html      : interactive 3D viewer coloured by attribution.
     <protein>/<GO_id>/residues.csv                 : every residue with all attribution signals.
     <protein>/<GO_id>/top_residues.csv             : the highest-scoring residues.
     <protein>/<GO_id>/activity_site_candidates.csv : contiguous candidate activity segments.
     <protein>/<GO_id>/top_kernel_windows.csv       : the kernel windows that drove the structure branch.
-    <protein>/<GO_id>/kernel_gradinput.npy         : residue-residue grad x input matrix.
     <protein>/<GO_id>/summary.json                 : the report's headline numbers and file paths.
     interpretability_summary.csv                   : one row per analyzed protein/GO-term pair.
     prediction_summary.csv, preds/, preds_propagated/, log.txt : as in ``deepfri2.py``.

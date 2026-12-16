@@ -9,7 +9,8 @@ deepFRI2 is an upgraded version of the well-established [deepFRI](https://www.na
 
 Like its predecessor, deepFRI2 operates in two complementary modes: sequence-based and sequence–structure-based. This dual approach enables robust functional inference in metagenomic settings — where protein structures are often unavailable — as well as structure-informed functional annotation when structural information is available.
 
-For training, deepFRI2 leverages [FRIData](https://github.com/Tomasz-Lab/FRIdata), a scalable and efficient library for generating large, non-redundant protein datasets.
+- For training, fine-tuning and retraining, deepFRI2 leverages [deepFRI2-trainer](https://github.com/Tomasz-Lab/deepFRI2-trainer) repository (see its `README` for more details).
+- For input generation, the model uses [FRIData](https://github.com/Tomasz-Lab/FRIdata), a scalable and efficient library for generating large, non-redundant protein datasets.
 
 While maintaining similar input and output formats, the model architecture has been completely redesigned to incorporate recent advances in the field, particularly the use of protein language models as powerful representations of protein sequences. It consists of two submodules: sequence analyzer (utilizing ESM embeddings and lightweight attention pooling) and structural prober (processing distograms with shallow convolutional network). Signals from both models are merged using an ESM-conditioned gating mechanism. deepFRI2 outputs sequence-, structure-, and fusion-based predictions for each ontology (MF, CC, BP). The architecture is intentionally simple yet robust, enabling accurate functional annotation while maintaining high scalability and interpretability.
 
@@ -103,6 +104,52 @@ Predictions are written under the output folder for ontologies selected by the `
 
 For a quick overview of predicted functions, please take a look at the `pred_prob` (raw probabilities) column in `prediction_summary.csv` — or, when you run with `--prop`, the `pred_prop_prob` column (consistent probabilities i.e., the more general the term, the higher its probability). In some cases, it is also useful to check purely structure- and sequence-based outputs (see `struct_prob`, `seq_prob` etc.). For a downstream analysis, you may wish to check the full output in `preds` (and, with `--prop`, `preds_propagated`) folders.
 
+## Interpretability
+
+Like its predecessor ([deepFRI](https://www.nature.com/articles/s41467-021-23303-9)), deepFRI2 allows for residue-level identification of functionally relevant residues. For a given protein–GO term pair, the model produces a report with sequence- and structure-based analyses. Importantly, it also provides GO term-specific calibration curves to help users assess the reliability of the functional prediction and, in turn, how much to trust the identified residues.
+
+### Running it
+
+Reports are generated through a separate entry point that first predicts protein function and then explains the predictions. It requires structures, since the structural part is computed from coordinates. To explain specific protein and GO term pairs, list them in a CSV or TSV with `protein_id` and `go_term` columns:
+
+```bash
+python src/deepFRI2/interpret.py -i structures/ -o results/reports --go_terms pairs.tsv
+```
+
+Without `--go_terms`, every term scoring at least the first `--threshold` value is explained, up to `--max_terms` per protein and aspect (default 11); if none passes, the best `--top_k_fallback` terms are used. All `deepfri2.py` flags apply here as well, and known reference residues can be passed with `--true_residues` to be drawn on the plots for comparison.
+
+Explanations always come from the fusion model, weighted by its own gate, so a term decided on sequence grounds is explained mostly by sequence signals and a structure-driven term by structural ones.
+
+### Output
+
+One folder per protein and GO term, `<output_dir>/<protein>/<GO_id>/`:
+
+- `sequence_analysis.png` — the per-residue report.
+- `structure_analysis.html` — a self-contained interactive 3D viewer.
+- `activity_site_candidates.csv` — contiguous candidate sites, ranked and labelled `AS1`, `AS2`, ...
+- `residues.csv` / `top_residues.csv` — every attribution signal per residue.
+- `top_kernel_windows.csv` — the distogram windows that drove the structural branch.
+- `summary.json` — headline numbers and file paths.
+
+`interpretability_summary.csv` holds one row per analyzed pair.
+
+### Reading the report
+
+In `sequence_analysis.png` the figure header gives the fusion, sequence and structure probabilities and the gate. The panels:
+
+- **Confidence estimation** — precision and recall at every threshold for this particular term, on the evaluation and test splits, since a score of 0.4 can be strong evidence for a rare term and weak for a common one. Shown only when a calibration file is present under `params/<ontology>/`.
+- **Sequence signal** — per-residue attribution of the sequence branch, with the pooling attention (sharp, residue-specific peaks).
+- **Structure signal** — the left panel shows the structural similarity map in its lower triangle and the residue–residue attribution in its upper triangle, so a contact that mattered can be read against the contact that exists. The right panel shows which windows the kernels responded to.
+- **Combined signal** — the gate merges the two branch signals into the combined influence (bars), from which the activity score (line) is derived. The merge is multiplicative, so both drop wherever either branch provides little or no signal.
+
+### Reading the 3D view
+
+`structure_analysis.html` is self-contained and opens in any browser. It shows the structure alongside a per-residue sequence track and a side panel with three controls:
+
+- **Colour residues by** selects the signal painted on both the structure and the track: `Sequence local`, `Structure local (all)`, `Structure local (top)` or `Activity score` (default). Values are normalized from 0 (inactive) to 1 (most active), and the panel states what each signal measures. Comparing the sequence and structure colourings shows whether the two branches agree on a site.
+- **Pinned residues** collects residues clicked on the ribbon, on an atom or in the sequence track, and lists their attribution values for this GO term. `Clear` empties the list.
+- **Activity-site candidates** lists the `AS` segments of `activity_site_candidates.csv`, each with a `Focus` button that centres the view on it.
+
 ## Runtime
 
 End-to-end runtime (excluding model loading at startup, which usually takes a couple of seconds per run) depends primarily on the available compute resources and the protein length. Initial benchmarks with the default settings (batch size: 32) yielded the following throughput:
@@ -115,15 +162,6 @@ These measurements were obtained on protein datasets with median sequence length
 For large-scale inference, we recommend a GPU or a multi-core CPU cluster. On CPU, ESM embeddings are computed one sequence at a time, each forward using all available core.
 
 Running the model on a personal computer (e.g., a laptop) is also possible. Initial tests on an Apple M3 Pro (11 CPU cores, 18 GB RAM) with a small set of proteins (median length ~150 aa; batch size: 32) took ~1.8 s/protein for embedding generation and ~32 s/protein for model inference — the structure model is markedly slower here because Apple-Silicon PyTorch ships a generic (non-MKL) CPU build. Local CPU inference is therefore best suited to small runs (e.g., select a subset of .cif/.pdb files with `--ids_file`) or with sequence-only mode (in such case, inference time drastically decreases to 2 s/protein).
-
-## Future releases
-
-The model is still under development. We will soon add (among other things): 
-- interpretability module
-- architectural details
-- detailed benchmarks
-
-In the nearest future we also plan to share the whole training pipeline in a fully reproducible manner. 
 
 ## Troubleshooting
 

@@ -3,21 +3,23 @@
 Given one protein and one predicted GO term, ``analyze_go_term`` attributes the fusion model's
 score back to individual residues and residue–residue contacts, combining several signals:
 
-- sequence branch: pooling attention, grad x input and integrated gradients on the ESM embeddings;
-- structure branch: grad x input and integrated gradients on the distogram (full map, plus the
-  diagonal-band and off-diagonal kernel groups separately), and the per-window kernel scores
-  weighted by their gradients;
+- sequence branch: grad x input on the ESM embeddings, and the pooling attention the model reports;
+- structure branch: grad x input on the distogram (full map, plus the diagonal-band and
+  off-diagonal kernel groups separately), the per-window kernel scores weighted by their
+  gradients, and the model's own per-residue kernel attributions;
 - the two branches are merged with the model's own gate, so a term dominated by the sequence
   branch is explained mostly by sequence signals and vice versa.
 
-The per-residue curves are then reduced to a activity-site propensity from which contiguous
+The per-residue curves are then reduced to an activity-site propensity from which contiguous
 candidate sites are extracted. ``analyze_records_with_interpretability`` drives this over a list
 of protein records and writes one report bundle per protein/GO-term pair
-(plots, residue tables, candidate sites, a 3D structure viewer and a summary JSON) via
+(plot, residue tables, candidate sites, a 3D structure viewer and a summary JSON) via
 ``save_analysis_bundle``; see ``interpret.py`` for the CLI that feeds it.
 
-Attribution is computed in float32 with AMP disabled (see ``analyze_go_term``), so numbers are
-stable but the per-term cost is dominated by the integrated-gradients steps.
+Attribution is computed in float32 with AMP disabled (see ``analyze_go_term``), so the numbers are
+stable across devices; the per-term cost is dominated by the backward passes.
+
+``../interpretability/measures_new.md`` specifies every measure the report contains.
 """
 
 from __future__ import annotations
@@ -60,46 +62,31 @@ _HOT_HIGH = np.array([179, 35, 23], dtype=np.float32)
 # "how much this signal counts". Across the two *branches* a weighted sum is the wrong rule
 # altogether -- the two curves have incomparable shape, not just scale -- so the gate merges them
 # multiplicatively; see the geometric merge in `analyze_go_term`.
-#
-# The values come from redistributing the weights of the retired integrated-gradients terms over
-# the signals that remain, preserving the relative ordering the original weighting expressed:
-#   * within a branch combo, the surviving weights were renormalized to sum to 1
-#     (sequence 0.25 : 0.15 -> 0.65 : 0.35; structure 0.35 : 0.35 : 0.15 -> 0.40 : 0.40 : 0.20);
-#   * in the activity score, each integrated-gradients term was replaced by its grad x input
-#     counterpart at the same weight -- both attribute the same logit to the same input, so the
-#     eight-signal balance is unchanged.
 # ------------------------------------------------------------------------------------------------
 
-# How much a near-zero branch can veto the other in the geometric merge. Each branch combo is in
-# [0, 1], so log(x + floor) bottoms out at log(floor): a smaller floor makes the merge more strictly
-# "both branches must agree", a larger one closer to an average. 1e-4 was the value benchmarked.
+# Influence of near-zero branch predictions on geometric fusion
 BRANCH_MERGE_FLOOR = 1e-4
 
 # Sequence branch: grad x input on the ESM embeddings, plus the pooling attention the model reports.
 # Attention is not an attribution (it says where the model looked, not what changed the score), so
 # it stays the minority term.
-SEQ_COMBO_WEIGHTS = {"grad_x_input": 0.65, "attention": 0.35}
+SEQ_COMBO_WEIGHTS = {"grad_x_input": 0.70, "attention": 0.30}
 
 # Structure branch: pair-level grad x input on the distogram, window-level kernel score x gradient,
 # and the model's own per-residue kernel attributions.
-STRUCT_COMBO_WEIGHTS = {"grad_x_input": 0.40, "kernel_score_x_grad": 0.40, "kernel_attr": 0.20}
-
-# Signed structure combination: the pair-level signal is sharper than the window-level one, which is
-# smeared over a whole window span, hence the larger share.
-STRUCT_SIGNED_WEIGHTS = {"grad_x_input": 0.60, "kernel_score_x_grad": 0.40}
+STRUCT_COMBO_WEIGHTS = {"grad_x_input": 0.40, "kernel_score_x_grad": 0.30, "kernel_attr": 0.30}
+STRUCT_MERGE_CAP = 0.30
 
 # Functional-activity score: the multi-signal heuristic ranking residues as candidate activity
-# sites. It deliberately re-uses signals already inside `combined_abs` (as the original did), so a
-# residue supported by several independent signals outranks one carried by a single strong curve.
+# sites. It deliberately re-uses signals already inside `combined_abs`, so a residue supported by
+# several independent signals outranks one carried by a single strong curve.
 ACTIVITY_SCORE_WEIGHTS = {
-    "combined_abs": 0.30,          # the gate-weighted fusion of both branches
-    "combined_signed_positive": 0.18,  # only score-increasing evidence
-    "seq_grad_abs": 0.14,          # sequence branch, residue level
-    "struct_grad_abs": 0.14,       # structure branch, residue level
+    "combined_abs": 0.40,          # the gate-weighted fusion of both branches
+    "seq_grad_abs": 0.20,          # sequence branch, residue level
+    "struct_grad_abs": 0.20,       # structure branch, residue level
     "kernel_abs_total": 0.10,      # structure branch, window level
-    "kernel_overlap_weight": 0.08,  # how strongly top kernel windows cover the residue
-    "kernel_overlap_count": 0.04,  # how many of them do
-    "seq_attention": 0.02,         # weakest evidence, kept as a tie-breaker
+    "kernel_overlap_weight": 0.05,  # how strongly top kernel windows cover the residue
+    "kernel_overlap_count": 0.05,  # how many of them do
 }
 
 
@@ -193,14 +180,6 @@ def _normalize_positive(values: np.ndarray) -> np.ndarray:
     return values / vmax
 
 
-def _normalize_signed(values: np.ndarray) -> np.ndarray:
-    values = np.asarray(values, dtype=np.float32)
-    vmax = float(np.max(np.abs(values))) if values.size else 0.0
-    if vmax <= 0.0 or not np.isfinite(vmax):
-        return np.zeros_like(values, dtype=np.float32)
-    return values / vmax
-
-
 def _close_small_gaps(mask: np.ndarray, max_gap: int = 1) -> np.ndarray:
     mask = np.asarray(mask, dtype=bool).copy()
     if mask.size == 0 or int(max_gap) <= 0:
@@ -256,53 +235,41 @@ def _build_activity_site_candidates(
     max_segments: int = 5,
     gap_tolerance: int = 1,
     min_segment_len: int = 2,
-) -> tuple[np.ndarray, np.ndarray, float, pd.DataFrame, np.ndarray]:
+) -> tuple[np.ndarray, float, pd.DataFrame, np.ndarray]:
     """Build the activity score and call contiguous candidate sites from it.
 
-    Returns ``(additive_score, multiplicative_score, threshold, candidates, segment_labels)``.
+    Returns ``(activity_score, threshold, candidates, segment_labels)``.
 
-    The **additive** score -- the weighted sum of the normalized ingredients -- is what calls the
-    segments, and is the score the reports have always used. The **multiplicative** score is the same
-    ingredients under the same weights combined as a weighted geometric mean, i.e. an AND-like rule:
-    a residue needs support from several signals rather than one strong one. It is computed and
-    plotted alongside for comparison because the same substitution at the *branch* merge measurably
-    improved localization (see ``benchmark.md`` §6-§7); whether it also helps here is open, so it does
-    not yet drive the segments.
+    The score is a weighted **geometric mean** of the normalized ingredients -- an AND-like rule:
+    a residue needs support from several signals rather than one strong one, so the curve drops low
+    between peaks instead of riding on whichever ingredient happens to be broad.
     """
     residue_count = int(analysis["residue_count"])
     if residue_count <= 0:
         empty = np.zeros(0, dtype=np.float32)
-        return empty, empty, 0.0, pd.DataFrame(), np.array([], dtype=object)
+        return empty, 0.0, pd.DataFrame(), np.array([], dtype=object)
 
     # Every ingredient normalized to its own maximum, then weighted by ACTIVITY_SCORE_WEIGHTS.
     components = {
         "combined_abs": analysis["combined_abs"],
-        "combined_signed_positive": np.clip(
-            np.asarray(analysis["combined_signed"], dtype=np.float32), 0.0, None
-        ),
         "seq_grad_abs": analysis["seq_grad_abs"],
         "struct_grad_abs": analysis["kernel_grad_x_input_full_abs"],
         "kernel_abs_total": analysis["kernel_abs_total"],
         "kernel_overlap_weight": analysis["kernel_overlap_weight"],
         "kernel_overlap_count": analysis["kernel_overlap_count"],
-        "seq_attention": analysis["seq_attention"],
     }
     normalized = {name: _normalize_positive(values) for name, values in components.items()}
-    raw_score = np.zeros(residue_count, dtype=np.float32)
     log_score = np.zeros(residue_count, dtype=np.float32)
     for name, weight in ACTIVITY_SCORE_WEIGHTS.items():
-        raw_score = raw_score + np.float32(weight) * normalized[name]
         log_score = log_score + np.float32(weight) * np.log(normalized[name] + BRANCH_MERGE_FLOOR)
     smooth_window = 3 if residue_count < 80 else 5
     if residue_count >= 240:
         smooth_window = 7
-    smoothed_score = _normalize_positive(_smooth1d(raw_score, smooth_window))
-    multiplicative_score = _normalize_positive(_smooth1d(np.exp(log_score), smooth_window))
+    smoothed_score = _normalize_positive(_smooth1d(np.exp(log_score), smooth_window))
 
     peak_value = float(np.max(smoothed_score)) if smoothed_score.size else 0.0
     if peak_value <= 0.0 or not np.isfinite(peak_value):
-        return (smoothed_score, multiplicative_score, 0.0, pd.DataFrame(),
-                np.array([""] * residue_count, dtype=object))
+        return (smoothed_score, 0.0, pd.DataFrame(), np.array([""] * residue_count, dtype=object))
 
     quantile_level = 0.75 if residue_count < 25 else 0.82
     score_threshold = max(
@@ -419,8 +386,7 @@ def _build_activity_site_candidates(
         end = int(row["end_index_1based"])
         segment_labels[start:end] = str(row["segment_label"])
 
-    return (smoothed_score, multiplicative_score, float(score_threshold), candidates,
-            segment_labels)
+    return smoothed_score, float(score_threshold), candidates, segment_labels
 
 
 def _ensure_batch(tensor: torch.Tensor) -> torch.Tensor:
@@ -648,7 +614,6 @@ def _top_residue_table(
         "residue_id",
         "residue_aa",
         "combined_abs",
-        "combined_signed",
         "seq_grad_abs",
         "struct_grad_abs",
         "kernel_contrib_abs",
@@ -795,11 +760,7 @@ def _residue_report_table(analysis: dict[str, Any]) -> pd.DataFrame:
     residue_df["kernel_overlap_weight"] = analysis["kernel_overlap_weight"]
     residue_df["kernel_overlap_count"] = analysis["kernel_overlap_count"]
     residue_df["combined_abs"] = analysis["combined_abs"]
-    residue_df["combined_signed"] = analysis["combined_signed"]
     residue_df["activity_score"] = analysis.get("activity_score", np.zeros(len(residue_df), dtype=np.float32))
-    residue_df["activity_score_multiplicative"] = analysis.get(
-        "activity_score_multiplicative", np.zeros(len(residue_df), dtype=np.float32)
-    )
     residue_df["activity_threshold"] = float(analysis.get("activity_threshold", 0.0))
     residue_df["activity_segment_label"] = analysis.get("activity_segment_labels", np.array([""] * len(residue_df), dtype=object))
     residue_df["rank"] = residue_df["combined_abs"].rank(method="first", ascending=False).astype(int)
@@ -830,9 +791,7 @@ def _residue_report_table(analysis: dict[str, Any]) -> pd.DataFrame:
         "kernel_overlap_weight",
         "kernel_overlap_count",
         "combined_abs",
-        "combined_signed",
         "activity_score",
-        "activity_score_multiplicative",
         "activity_threshold",
         "activity_segment_label",
     ]
@@ -1033,13 +992,19 @@ def analyze_go_term(
         branch_total = seq_branch_weight + struct_branch_weight + EPS
         seq_weight = seq_branch_weight / branch_total
         struct_weight = struct_branch_weight / branch_total
+        # The gate ranks the branches for *prediction*; for *attribution* the structure branch is
+        # the weaker localizer, so its share of the merge is capped (see STRUCT_MERGE_CAP). These
+        # are the weights the merge actually uses and the ones the report quotes.
+        if struct_weight > STRUCT_MERGE_CAP:
+            struct_weight = STRUCT_MERGE_CAP
+            seq_weight = 1.0 - STRUCT_MERGE_CAP
 
         # Per-branch combination of the surviving attribution signals. Every ingredient is
         # normalized to its own maximum *before* weighting: the signals live on unrelated scales
         # (a summed grad x input over 1280 embedding channels vs. an attention mass vs. a kernel
         # score x gradient), so only after normalization do the weights below mean what they say.
-        # Weights within a branch sum to 1 and keep the relative ordering the signals had when
-        # integrated gradients still anchored these sums (see COMBINED_WEIGHTS).
+        # Weights within a branch sum to 1 (see SEQ_COMBO_WEIGHTS / STRUCT_COMBO_WEIGHTS and the
+        # measurement note above them).
         seq_combo = _normalize_positive(
             SEQ_COMBO_WEIGHTS["grad_x_input"] * _normalize_positive(seq_grad_abs)
             + SEQ_COMBO_WEIGHTS["attention"] * _normalize_positive(seq_attention)
@@ -1049,35 +1014,10 @@ def analyze_go_term(
             + STRUCT_COMBO_WEIGHTS["kernel_score_x_grad"] * _normalize_positive(kernel_abs_total)
             + STRUCT_COMBO_WEIGHTS["kernel_attr"] * _normalize_positive(np.abs(attr_sum_np))
         )
-        # The gate decides how much each branch explains this term, so it also weights the merge --
-        # but as a weighted *geometric* mean (a weighted sum in log space), not an arithmetic one.
-        #
-        # Why: the structure branch's per-residue curve is broad and high-baseline (it barely varies
-        # between a site and the bulk), while the sequence branch is near-zero except for sharp peaks.
-        # Added arithmetically, the structural curve contributes a flat pedestal that compresses the
-        # dynamic range the ranking depends on, and it does so in proportion to its weight. Multiplied,
-        # it *modulates* the sequence evidence instead: it can sharpen or veto a peak, and reorder
-        # residues the sequence branch scores alike, without flattening the result.
-        #
-        # Measured on the benchmarks (range-level average precision, held-out halves):
-        #   GO:0005488, structure branch confident   arithmetic 0.446  geometric 0.505  sequence 0.503
-        #   GO:0020037, structure branch weak        arithmetic 0.530  geometric 0.775  sequence 0.776
-        # So the geometric rule matches the sequence branch where the structure branch has nothing to
-        # add, and overtakes it where the structure branch is confident -- which the arithmetic rule
-        # never does at any weight.
         combined_abs = _normalize_positive(
             np.exp(
                 seq_weight * np.log(_normalize_positive(seq_combo) + BRANCH_MERGE_FLOOR)
                 + struct_weight * np.log(_normalize_positive(struct_combo) + BRANCH_MERGE_FLOOR)
-            )
-        )
-        # Signed counterpart: the sequence branch has one signed signal left, the structure branch
-        # two (pair-level grad x input and window-level kernel score x gradient).
-        combined_signed = (
-            seq_weight * _normalize_signed(seq_grad_signed)
-            + struct_weight * _normalize_signed(
-                STRUCT_SIGNED_WEIGHTS["grad_x_input"] * _normalize_signed(struct_grad_signed)
-                + STRUCT_SIGNED_WEIGHTS["kernel_score_x_grad"] * _normalize_signed(kernel_signed_total)
             )
         )
 
@@ -1112,19 +1052,17 @@ def analyze_go_term(
         )
         _, kernel_overlap_weight = _collapse_pair_matrix_to_residues(kernel_overlap_weight_map, residue_count)
         _, kernel_overlap_count = _collapse_pair_matrix_to_residues(kernel_overlap_count_map, residue_count)
-        (activity_score, activity_score_multiplicative, activity_threshold,
+        (activity_score, activity_threshold,
          activity_site_candidates, activity_segment_labels) = _build_activity_site_candidates(
             {
                 "residue_count": residue_count,
                 "residue_df": residue_df,
                 "combined_abs": combined_abs,
-                "combined_signed": combined_signed,
                 "seq_grad_abs": seq_grad_abs,
                 "kernel_grad_x_input_full_abs": struct_grad_abs,
                 "kernel_abs_total": kernel_abs_total,
                 "kernel_overlap_weight": kernel_overlap_weight,
                 "kernel_overlap_count": kernel_overlap_count,
-                "seq_attention": seq_attention,
             }
         )
         timings_s["postprocess_and_reports"] = time.perf_counter() - step_start
@@ -1175,12 +1113,10 @@ def analyze_go_term(
             "kernel_overlap_weight": _smooth1d(kernel_overlap_weight, smooth_window),
             "kernel_overlap_count": _smooth1d(kernel_overlap_count, smooth_window),
             "activity_score": activity_score,
-            "activity_score_multiplicative": activity_score_multiplicative,
             "activity_threshold": activity_threshold,
             "activity_site_candidates": activity_site_candidates,
             "activity_segment_labels": activity_segment_labels,
             "combined_abs": _smooth1d(combined_abs, smooth_window),
-            "combined_signed": _smooth1d(combined_signed, smooth_window),
             "kernel_windows": kernel_windows,
             "kernel_gradinput_matrix": kernel_gradinput_matrix,
             "timings_s": timings_s,
@@ -1539,10 +1475,16 @@ def _draw_calibration_key(key_spec, fig, calibration: dict[str, Any]) -> None:
 
 def _draw_calibration_row(fig, row_spec, analysis: dict[str, Any], calibration: dict[str, Any]) -> None:
     """The three calibration panels (fusion / sequence / structure) as one full-width row."""
-    # Three plot columns plus a narrow one for the key, so no annotation has to share a corner
-    # with the curves or with another annotation.
+    # A title strip over the whole row, then three plot columns plus a narrow one for the key, so
+    # no annotation has to share a corner with the curves or with another annotation.
+    # The strip has to be tall enough that its title clears the per-panel titles below it; at 0.07
+    # the two land on the same line.
+    rows = row_spec.subgridspec(2, 1, height_ratios=[0.16, 1.0], hspace=0.0)
+    heading_ax = fig.add_subplot(rows[0])
+    heading_ax.axis("off")
+    heading_ax.set_title("Confidence estimation", fontsize=13, fontweight="bold")
     widths = [1.0] * len(CALIBRATION_MODELS) + [0.31]
-    columns = row_spec.subgridspec(1, len(widths), width_ratios=widths, wspace=0.10)
+    columns = rows[1].subgridspec(1, len(widths), width_ratios=widths, wspace=0.10)
     for index, (model_key, model_label, probability_key) in enumerate(CALIBRATION_MODELS):
         ax = fig.add_subplot(columns[index])
         _draw_term_calibration(ax, calibration, model_key, model_label,
@@ -1618,53 +1560,50 @@ def plot_sequence_analysis(analysis: dict[str, Any], save_path: Path | None = No
     residue_count = int(analysis["residue_count"])
     go_label = _go_term_display(analysis["go_term"], analysis.get("go_term_name"))
 
-    # Residue tracks stacked and sharing the residue axis: sequence branch, then the structure
-    # branch from coarse to fine, then the aggregate. The two pair-level maps sit side by side in
-    # their own full-width row (they are L x L, so they are drawn square rather than stretched to
-    # the track width, which means they do not share the tracks' x axis).
+    # Four rows, in reading order: what the score is worth, what the model concluded, and the two
+    # branches it concluded it from. The aggregate comes before its evidence on purpose -- it is
+    # the panel a reader acts on, and the branches below explain it rather than build up to it.
     #
-    # Heights are in inches (they sum to the figure height) rather than arbitrary ratios, so the maps
-    # row can be made as tall as a map is wide -- MAP_SIZE below -- which is what makes the maps come
-    # out square. They are drawn with aspect="auto" and fill their cell exactly; a fixed "equal"
-    # aspect would letterbox them instead.
+    #   1  Confidence estimation   calibration curves for this GO term (only when shipped)
+    #   2  Combined signal         combined_abs + the activity score and its candidate sites
+    #   3  Sequence signal         |grad x input| on the embeddings + pooling attention
+    #   4  Structure signal        the two pair-level maps
+    #
+    # Rows 2-3 are residue-indexed and share that axis; rows 1 and 4 do not (a score threshold and
+    # an L x L map), so neither is spanned by the activity-site bands.
+    #
+    # Heights are in inches (they sum to the figure height) rather than arbitrary ratios, so the
+    # maps row can be made as tall as a map is wide -- MAP_SIZE below -- which is what lets the maps
+    # come out square.
     #
     # tight_layout, not constrained_layout: the latter shrinks these part-width map axes to ~2.8"
     # when the figure also holds full-width tracks, which flattens the maps.
     #
-    # The calibration row sits on top of all of it and is the odd one out: its x axis is a score
-    # threshold, not a residue index, so it is neither shared with the tracks nor spanned by the
-    # activity-site bands. It is only drawn when the ontology's calibration file was shipped, and
-    # everything below shifts down by `offset` when it is.
     # Row height in inches. It is not the size the maps come out: the row also pays for their
     # title, xlabel and tick labels, and squaring them (below) trims the surplus width, so a map
-    # lands at roughly MAP_SIZE - 1.2 on a side. Raised from 6.0 to keep the squared maps as large
-    # as the stretched ones used to be.
+    # lands at roughly MAP_SIZE - 1.2 on a side.
     MAP_SIZE = 7.0
     calibration = analysis.get("calibration")
     offset = 1 if calibration else 0
-    # One height for every residue-index line panel. They are read against each other -- a peak in
-    # the sequence signal is compared with the same residue in the structure signals and in the
-    # combined one -- and equal heights mean equal vertical scale per panel, so a taller-looking
-    # feature is a stronger one rather than one that happened to land in a roomier panel.
+    # One height for both residue-index line panels. They are read against each other -- a peak in
+    # the sequence signal is compared with the same residue in the combined one -- and equal heights
+    # mean equal vertical scale, so a taller-looking feature is a stronger one rather than one that
+    # happened to land in a roomier panel.
     TRACK_HEIGHT = 3.4        # inches
     panel_heights = (([CALIBRATION_ROW_HEIGHT] if calibration else [])
-                     + [TRACK_HEIGHT] * 3 + [MAP_SIZE] + [TRACK_HEIGHT] * 2)
+                     + [TRACK_HEIGHT] * 2 + [MAP_SIZE])
     fig = plt.figure(figsize=(16, sum(panel_heights)))
     grid = fig.add_gridspec(len(panel_heights), 1, height_ratios=panel_heights)
 
     if calibration:
         _draw_calibration_row(fig, grid[0], analysis, calibration)
 
-    track_rows = tuple(offset + row for row in (0, 1, 2, 4, 5))
-    axes = []
-    for row in track_rows:
-        shared = axes[0] if axes else None
-        axes.append(fig.add_subplot(grid[row], sharex=shared))
-    # Keep panel numbering readable below: axes[0..2] curves, axes[3] maps row, axes[4:] curves.
-    axes = axes[:3] + [None] + axes[3:]
-    # Every track keeps its own residue tick labels even though they share the axis. The panels are
-    # tall and the maps row sits between them, so reading a peak off the bottom-most axis means
-    # tracking a vertical across a foot of figure; repeating the labels costs one line of ticks.
+    summary_ax = fig.add_subplot(grid[offset + 0])
+    sequence_ax = fig.add_subplot(grid[offset + 1], sharex=summary_ax)
+    # The tracks the activity-site bands are drawn across.
+    residue_tracks = (summary_ax, sequence_ax)
+    # Both keep their own residue tick labels even though they share the axis: the maps row sits
+    # below them, and reading a peak off a distant axis is not reading.
 
     # The maps row gets its own column layout with the colorbars as *separate* axes. Attaching them
     # to the map axes instead would steal width from the map -- and steal different amounts from each
@@ -1675,7 +1614,11 @@ def plot_sequence_analysis(analysis: dict[str, Any], save_path: Path | None = No
     # the outer bar's right-hand labels and the right map's y axis.
     #   map | flipped bar's labels | bar | gap | bar | labels + right map's y axis | map | gap | bar | slack
     map_widths = [MAP_SIZE, 0.62, 0.16, 0.08, 0.16, 1.15, MAP_SIZE, 0.10, 0.16, 0.50]
-    map_grid = grid[offset + 3].subgridspec(1, len(map_widths), width_ratios=map_widths, wspace=0.0)
+    map_row = grid[offset + 2].subgridspec(2, 1, height_ratios=[0.08, 1.0], hspace=0.0)
+    section_ax = fig.add_subplot(map_row[0])
+    section_ax.axis("off")
+    section_ax.set_title("Structure signal", fontsize=13, fontweight="bold")
+    map_grid = map_row[1].subgridspec(1, len(map_widths), width_ratios=map_widths, wspace=0.0)
     map_axes = (fig.add_subplot(map_grid[0]), fig.add_subplot(map_grid[6]))
     # Inner bar first in the list, so the flipped one sits next to the left map.
     left_caxes = (fig.add_subplot(map_grid[2]), fig.add_subplot(map_grid[4]))
@@ -1683,37 +1626,43 @@ def plot_sequence_analysis(analysis: dict[str, Any], save_path: Path | None = No
 
     # Attention sums to 1 over the sequence while |grad x input| is a sum over 1280 channels, so a
     # shared y-axis flattens attention to a line at zero: give it its own axis.
-    axes[0].plot(x, analysis["seq_grad_abs"], label="Local: |grad x input|", lw=1.0, color="#f18f01")
-    axes[0].set_ylabel("|grad x input|")
-    attention_ax = axes[0].twinx()
+    sequence_ax.plot(x, analysis["seq_grad_abs"], label="Local: |grad x input|", lw=1.0, color="#f18f01")
+    sequence_ax.set_ylabel("|grad x input|")
+    attention_ax = sequence_ax.twinx()
     attention_ax.plot(x, analysis["seq_attention"], label="Global: attention", lw=1.2, color="#305f72")
     attention_ax.set_ylabel("Attention", color="#305f72")
-    attention_ax.set_title("Sequence signal")
+    attention_ax.set_title("Sequence signal", fontsize=13, fontweight="bold")
     attention_ax.tick_params(axis="y", labelcolor="#305f72")
-    handles = axes[0].get_legend_handles_labels()
+    handles = sequence_ax.get_legend_handles_labels()
     twin_handles = attention_ax.get_legend_handles_labels()
-    axes[0].legend(handles[0] + twin_handles[0], handles[1] + twin_handles[1], loc="upper right")
+    sequence_ax.legend(handles[0] + twin_handles[0], handles[1] + twin_handles[1], loc="upper right")
+    sequence_ax.set_xlabel("Residue index (1-based)")
 
-    axes[1].plot(x, analysis["kernel_attr_diag"], label="Diagonal", lw=1.0)
-    axes[1].plot(x, analysis["kernel_attr_anti"], label="Anti-diagonal", lw=1.0)
-    axes[1].plot(x, analysis["kernel_attr_sum"], label="Summed", lw=1.2)
-    axes[1].axhline(0.0, color="black", lw=0.8, alpha=0.4)
-    axes[1].set_ylabel("Attribution")
-    axes[1].set_title("Structure global signal")
-    axes[1].legend(loc="upper right")
-
-    axes[2].plot(x, analysis["kernel_grad_x_input_diag_abs"], label="Diagonal", lw=1.0)
-    axes[2].plot(x, analysis["kernel_grad_x_input_anti_abs"], label="Anti-diagonal", lw=1.0)
-    axes[2].plot(x, analysis["kernel_grad_x_input_full_abs"], label="Summed", lw=1.0)
-    axes[2].set_ylabel("|grad x input|")
-    axes[2].set_title("Structure local signal")
-    axes[2].legend(loc="upper right")
+    # "Structure global signal" -- the model's own per-residue kernel attributions
+    # (kernel_attr_diag / _anti / _sum) -- was dropped as uninformative: the three curves track each
+    # other and vary over tens of residues, so they localize nothing a reader can act on.
+    #
+    # "Top-kernel overlap" -- kernel score x gradient plus the window-overlap summaries -- is
+    # commented out below rather than deleted, so it can be restored without reconstructing it.
+    # Both measures are still computed, still feed `combined_abs` and the activity score, and are
+    # still columns of residues.csv; only the panels are gone.
+    #
+    # overlap_ax.plot(x, analysis["kernel_signed_diag"], label="Diagonal", lw=1.0)
+    # overlap_ax.plot(x, analysis["kernel_signed_anti"], label="Anti-diagonal", lw=1.0)
+    # overlap_ax.plot(x, analysis["kernel_abs_total"], label="|diag| + |anti|", lw=1.0, ls="--")
+    # overlap_ax.plot(x, _normalize_positive(analysis["kernel_overlap_weight"]),
+    #                 label="Overlap (sum)", lw=1.0, color="#7a5195")
+    # overlap_ax.plot(x, _normalize_positive(analysis["kernel_overlap_count"]),
+    #                 label="Overlap (count)", lw=1.0, ls=":", color="#ef5675")
+    # overlap_ax.axhline(0.0, color="black", lw=0.8, alpha=0.4)
+    # overlap_ax.set_ylabel("Top-kernel overlap")
+    # overlap_ax.legend(loc="upper right")
 
     # Pair-level view of the same structure branch: where the attribution sits on the distance map,
     # and where the top kernel windows pile up. Square, side by side.
     map_left, map_right = map_axes
     draw_structure_vs_attribution_map(fig, map_left, analysis, aspect="auto", caxes=left_caxes)
-    map_left.set_title("Structure (lower) vs residue-residue |grad x input| signed (upper)", fontsize=10)
+    map_left.set_title("Structure (lower) vs residue-residue |grad x input| (upper)", fontsize=10)
     draw_kernel_overlap_map(fig, map_right, analysis, aspect="auto", cax=right_cax)
     map_right.set_title("Structure window overlap (native search space)", fontsize=10)
     for ax in map_axes:
@@ -1721,37 +1670,8 @@ def plot_sequence_analysis(analysis: dict[str, Any], save_path: Path | None = No
         ax.set_ylabel("Residue index", fontsize=9)
         ax.tick_params(labelsize=8)
 
-    axes[4].plot(x, analysis["kernel_signed_diag"], label="Diagonal", lw=1.0)
-    axes[4].plot(x, analysis["kernel_signed_anti"], label="Anti-diagonal", lw=1.0)
-    axes[4].plot(x, analysis["kernel_abs_total"], label="|diag| + |anti|", lw=1.0, ls="--")
-    axes[4].plot(
-        x,
-        _normalize_positive(analysis["kernel_overlap_weight"]),
-        label="Overlap (sum)",
-        lw=1.0,
-        color="#7a5195",
-    )
-    axes[4].plot(
-        x,
-        _normalize_positive(analysis["kernel_overlap_count"]),
-        label="Overlap (count)",
-        lw=1.0,
-        ls=":",
-        color="#ef5675",
-    )
-    axes[4].axhline(0.0, color="black", lw=0.8, alpha=0.4)
-    axes[4].set_ylabel("Top kernels overlap")
-    axes[4].legend(loc="upper right")
-
-    summary_ax = axes[5]
     summary_ax.bar(x, analysis["combined_abs"], color="#305f72", alpha=0.85, label="Combined influence")
-    summary_ax.plot(x, _normalize_positive(np.abs(analysis["combined_signed"])), color="#f18f01", lw=1.0, label="|Combined signed|")
-    summary_ax.plot(x, analysis["activity_score"], color="#7c3aed", lw=1.2, label="Activity score (add.)")
-    if "activity_score_multiplicative" in analysis:
-        # Same ingredients and weights as the additive score, combined as a weighted geometric mean:
-        # a residue needs support from several signals rather than one strong one.
-        summary_ax.plot(x, analysis["activity_score_multiplicative"], color="#d60dbd", lw=1.2,
-                        ls="--", label="Activity score (multi.)")
+    summary_ax.plot(x, analysis["activity_score"], color="#7c3aed", lw=1.2, label="Activity score")
     if activity_threshold > 0.0:
         # The cut-off the segments below were called at. Drawn (it explains their extent) but kept
         # out of the legend: it is an internal segmentation threshold, not a signal to read off.
@@ -1764,9 +1684,8 @@ def plot_sequence_analysis(analysis: dict[str, Any], save_path: Path | None = No
         end = int(row["end_index_1based"])
         color = band_colors[idx % len(band_colors)]
         # Bands span the residue tracks only; the maps have their own axes and would be obscured.
-        for ax in axes:
-            if ax is not None:
-                ax.axvspan(start - 0.5, end + 0.5, color=color, alpha=0.12, zorder=0)
+        for ax in residue_tracks:
+            ax.axvspan(start - 0.5, end + 0.5, color=color, alpha=0.12, zorder=0)
         summary_ax.text(
             0.5 * (start + end),
             0.96 - 0.07 * idx,
@@ -1792,11 +1711,9 @@ def plot_sequence_analysis(analysis: dict[str, Any], save_path: Path | None = No
             label="GT residues",
         )
     summary_ax.set_ylabel("Normalized scores")
-    summary_ax.set_title("Combined signal")
-    summary_ax.set_xlabel("Residue index (1-based)")
+    summary_ax.set_title("Combined signal", fontsize=13, fontweight="bold")
     # Fixed legend order, independent of the order the artists were drawn in.
-    legend_order = ["|Combined signed|", "Combined influence", "Activity score (add.)",
-                    "Activity score (multi.)", "GT residues"]
+    legend_order = ["Combined influence", "Activity score", "GT residues"]
     handles, labels = summary_ax.get_legend_handles_labels()
     by_label = dict(zip(labels, handles))
     ordered = [(by_label[name], name) for name in legend_order if name in by_label]
@@ -1869,31 +1786,39 @@ def draw_structure_vs_attribution_map(fig, ax, analysis, *, aspect="equal", labe
 
     The distogram is symmetric and the model only ever searches the upper triangle, so the two
     signals can share one axis without overlapping: **lower triangle = the input structure**
-    (distance feature), **upper triangle = the signed residue-residue Grad x Input** that the
-    structure branch derived from it (the matrix also saved as ``kernel_gradinput.npy``). Reading
-    across the diagonal therefore compares "what the structure looks like here" with "what the
-    model made of it", and the top kernel windows are outlined where they natively live.
+    (distance feature), **upper triangle = the residue-residue |Grad x Input|** the structure
+    branch derived from it. Reading across the diagonal therefore compares "what the structure
+    looks like here" with "how much the model made of it", and the top kernel windows are outlined
+    where they natively live.
 
-    Colour limits for the attribution are symmetric around zero at the 99th percentile of
-    ``|attribution|``, so a handful of extreme pairs cannot wash the map out.
+    **Magnitude, not sign.** The sign of a pair-level Grad x Input says which way that one distance
+    would have to move to raise the logit, which is a counterfactual about a single pair of an
+    L x L matrix -- not a statement that the pair argues for or against the term. Drawn as a
+    diverging red/blue map it was read as exactly that, so the upper triangle now shows
+    ``|G_ij|``: how much this pair mattered, which is the question the map can actually answer.
+
+    The colour limit is the 99th percentile of ``|attribution|``, so a handful of extreme pairs
+    cannot wash the map out.
     """
     residue_count = int(analysis["residue_count"])
     dist_square = np.asarray(analysis["dist_square"], dtype=np.float32)[:residue_count, :residue_count]
     attribution = np.asarray(analysis["kernel_gradinput_matrix"], dtype=np.float32)
     attribution = attribution[:residue_count, :residue_count]
 
+    attribution = np.abs(attribution)
+
     lower = np.tri(residue_count, k=-1, dtype=bool)
     structure_half = np.ma.masked_where(~lower, dist_square)
     # The attribution matrix is symmetric by construction; show it once, in the upper triangle.
     attribution_half = np.ma.masked_where(lower, attribution)
 
-    finite = np.abs(attribution[np.isfinite(attribution)])
+    finite = attribution[np.isfinite(attribution)]
     limit = float(np.percentile(finite, 99)) if finite.size else 0.0
     limit = max(limit, EPS)
 
     structure_im = ax.imshow(structure_half, cmap="cividis", origin="upper", aspect=aspect)
     attribution_im = ax.imshow(
-        attribution_half, cmap="RdBu_r", origin="upper", aspect=aspect, vmin=-limit, vmax=limit
+        attribution_half, cmap="magma", origin="upper", aspect=aspect, vmin=0.0, vmax=limit
     )
     _draw_kernel_windows(ax, analysis.get("kernel_windows"), residue_count, label_windows=label_windows)
     ax.plot([-0.5, residue_count - 0.5], [-0.5, residue_count - 0.5], color="black", lw=0.8, alpha=0.45)
@@ -1950,60 +1875,6 @@ def draw_kernel_overlap_map(fig, ax, analysis, *, aspect="equal", cax=None):
     overlap_bar.set_label("Sum |grad x score|", fontsize=8)
     overlap_bar.ax.tick_params(labelsize=7)
     return overlap_im
-
-
-def plot_kernel_distmap_analysis(analysis: dict[str, Any], save_path: Path | None = None):
-    """Stand-alone pair-level figure: structure vs attribution, and kernel-window overlap.
-
-    Same two maps that ``plot_sequence_analysis`` embeds in its panel stack, drawn here at true
-    square aspect (the embedded copies are stretched to align with the residue tracks).
-    """
-    residue_count = int(analysis["residue_count"])
-    top_residues = analysis["top_residues"]["residue_index_1based"].astype(int).tolist()[:10]
-    go_label = _go_term_display(analysis["go_term"], analysis.get("go_term_name"))
-
-    fig, axes = plt.subplots(1, 2, figsize=(16, 7), dpi=140)
-    ax0, ax1 = axes
-
-    draw_structure_vs_attribution_map(fig, ax0, analysis)
-    for residue_idx in top_residues:
-        pos = int(residue_idx) - 1
-        ax0.axhline(pos, color="#ffffff", lw=0.5, alpha=0.22)
-        ax0.axvline(pos, color="#ffffff", lw=0.5, alpha=0.22)
-    ax0.set_title("Structure (lower) vs residue-residue grad x input (upper)")
-    ax0.set_xlabel("Residue index")
-    ax0.set_ylabel("Residue index")
-
-    draw_kernel_overlap_map(fig, ax1, analysis)
-    for residue_idx in top_residues:
-        pos = int(residue_idx) - 1
-        ax1.axhline(pos, color="#f8fafc", lw=0.45, alpha=0.15)
-        ax1.axvline(pos, color="#f8fafc", lw=0.45, alpha=0.15)
-    ax1.set_title("Structure window overlap (native search space)")
-    ax1.set_xlabel("Residue index")
-    ax1.set_ylabel("Residue index")
-    ax1.text(
-        0.01,
-        1.02,
-        "Native model view: upper triangle only | Cyan: >=2 overlaps | Black: >=3 overlaps",
-        transform=ax1.transAxes,
-        fontsize=8,
-        color="#334155",
-    )
-
-    fig.suptitle(
-        (
-            f"{analysis['protein_id']} | structure windows on distogram | "
-            f"fusion={analysis['pred_prob']:.3f}\n"
-            f"{go_label}"
-        ),
-        y=0.995,
-    )
-    plt.tight_layout()
-    if save_path is not None:
-        fig.savefig(save_path, dpi=140, bbox_inches="tight")
-        plt.close(fig)
-    return fig
 
 
 def _build_structure_plotly_figure(analysis: dict[str, Any]):
@@ -2116,14 +1987,10 @@ def _build_structure_3d_html(analysis: dict[str, Any]) -> str | None:
     )
 
     scores = np.asarray(analysis["combined_abs"], dtype=np.float32)
-    signed_scores = np.asarray(analysis["combined_signed"], dtype=np.float32)
     seq_attention = np.asarray(analysis["seq_attention"], dtype=np.float32)
     kernel_overlap_weight = np.asarray(analysis["kernel_overlap_weight"], dtype=np.float32)
     kernel_overlap_count = np.asarray(analysis["kernel_overlap_count"], dtype=np.float32)
     activity_score = np.asarray(analysis.get("activity_score", np.zeros_like(scores)), dtype=np.float32)
-    activity_score_multiplicative = np.asarray(
-        analysis.get("activity_score_multiplicative", np.zeros_like(scores)), dtype=np.float32
-    )
     activity_segment_labels = np.asarray(
         analysis.get("activity_segment_labels", np.array([""] * len(scores), dtype=object)),
         dtype=object,
@@ -2138,8 +2005,7 @@ def _build_structure_3d_html(analysis: dict[str, Any]) -> str | None:
         ("Sequence local", "seq_grad_abs"),
         ("Structure local (all)", "kernel_grad_x_input_full_abs"),
         ("Structure local (top)", "kernel_overlap_weight"),
-        ("Activity score (add.)", "activity_score"),
-        ("Activity score (multi.)", "activity_score_multiplicative"),
+        ("Activity score", "activity_score"),
     ]
     color_scores = {}
     for label, key in color_score_options:
@@ -2148,7 +2014,7 @@ def _build_structure_3d_html(analysis: dict[str, Any]) -> str | None:
             round(float(v), 5) for v in _normalize_positive(np.abs(values))[:len(residue_df)]
         ]
     color_score_labels = [label for label, _ in color_score_options]
-    default_color_score = "Activity score (add.)"
+    default_color_score = "Activity score"
     # One line per option, naming the panel of sequence_analysis.png that plots the same curve, so the
     # 3D colouring can be read against the 1-D figure without guessing.
     color_score_help = {
@@ -2156,20 +2022,18 @@ def _build_structure_3d_html(analysis: dict[str, Any]) -> str | None:
             "|Grad x Input| on the ESM embeddings. Plotted in <b>Sequence signal</b> "
             "(orange, \u201cLocal: |Grad x Input|\u201d). Sharp, residue-specific peaks.",
         "Structure local (all)":
-            "|Grad x Input| on the distogram, diagonal + off-diagonal. Plotted in "
-            "<b>Structure local signal</b> (green, \u201cSummed\u201d). Broad, varies over tens of "
-            "residues.",
+            "|Grad x Input| on the distogram, diagonal + off-diagonal, collapsed onto residues. "
+            "Not drawn as its own track in <b>sequence_analysis.png</b> \u2014 the pair-level "
+            "matrix it comes from is the upper triangle of the left-hand map. Broad, varies over "
+            "tens of residues.",
         "Structure local (top)":
-            "Overlap (sum): how strongly the top structure windows cover this residue. Plotted in "
-            "<b>Top kernels overlap</b> (purple, \u201cOverlap (sum)\u201d). Blocky \u2014 it changes "
-            "at window edges.",
-        "Activity score (add.)":
-            "Weighted <b>sum</b> of all signals. Plotted in <b>Combined signal</b> (solid purple). "
-            "This is the curve the AS candidate sites are called from.",
-        "Activity score (multi.)":
-            "Same ingredients and weights as a weighted <b>geometric mean</b>. Plotted in "
-            "<b>Combined signal</b> (dashed magenta). Stricter: several signals must agree, so it drops "
-            "lower between peaks.",
+            "Overlap (sum): how strongly the top structure windows cover this residue. Not drawn as "
+            "its own track in <b>sequence_analysis.png</b> \u2014 the windows it counts are the boxes "
+            "on the maps of <b>Structure signal</b>. Blocky \u2014 it changes at window edges.",
+        "Activity score":
+            "Weighted <b>geometric mean</b> of all signals. Plotted in <b>Combined signal</b> "
+            "(solid purple). Stricter than a sum \u2014 several signals must agree, so it drops low "
+            "between peaks. This is the curve the AS candidate sites are called from.",
     }
     top_table = analysis["top_residues"].copy().reset_index(drop=True)
     top_table = top_table.head(min(20, len(top_table)))
@@ -2189,14 +2053,12 @@ def _build_structure_3d_html(analysis: dict[str, Any]) -> str | None:
                 "index1": int(idx + 1),
                 "aa": str(row.get("residue_aa", "?")),
                 "score": float(scores[idx]),
-                "combined_signed": float(signed_scores[idx]),
                 "seq_grad": float(analysis["seq_grad_abs"][idx]),
                 "struct_grad": float(analysis["kernel_grad_x_input_full_abs"][idx]),
                 "kernel": float(analysis["kernel_abs_total"][idx]),
                 "overlap_weight": float(kernel_overlap_weight[idx]),
                 "overlap_count": float(kernel_overlap_count[idx]),
                 "activity_score": float(activity_score[idx]),
-                "activity_score_multiplicative": float(activity_score_multiplicative[idx]),
                 "activity_segment": str(activity_segment_labels[idx] or ""),
                 "attention": float(seq_attention[idx]),
                 "rank": int(rank_by_index[idx]),
@@ -2228,7 +2090,6 @@ def _build_structure_3d_html(analysis: dict[str, Any]) -> str | None:
                 ),
                 "color": meta["hotspot_color"],
                 "score": meta["score"],
-                "combined_signed": meta["combined_signed"],
                 "seq_grad": meta["seq_grad"],
                 "struct_grad": meta["struct_grad"],
                 "kernel": meta["kernel"],
@@ -2272,14 +2133,12 @@ def _build_structure_3d_html(analysis: dict[str, Any]) -> str | None:
             "aa": entry["aa"],
             "rank": entry["rank"],
             "score": entry["score"],
-            "combined_signed": entry["combined_signed"],
             "seq_grad": entry["seq_grad"],
             "struct_grad": entry["struct_grad"],
             "kernel": entry["kernel"],
             "overlap_weight": entry["overlap_weight"],
             "overlap_count": entry["overlap_count"],
             "activity_score": entry["activity_score"],
-            "activity_score_multiplicative": entry["activity_score_multiplicative"],
             "activity_segment": entry["activity_segment"],
             "attention": entry["attention"],
             "cartoon_color": entry["cartoon_color"],
@@ -2693,9 +2552,7 @@ def _build_structure_3d_html(analysis: dict[str, Any]) -> str | None:
             </div>
             <div style="display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; font-size: 11px; color: #334155; line-height: 1.5;">
               <div><strong>Combined abs</strong><br>${{meta.score.toFixed(3)}}</div>
-              <div><strong>Combined signed</strong><br>${{meta.combined_signed.toFixed(3)}}</div>
-              <div><strong>Activity score (add.)</strong><br>${{meta.activity_score.toFixed(3)}}</div>
-              <div><strong>Activity score (multi.)</strong><br>${{meta.activity_score_multiplicative.toFixed(3)}}</div>
+              <div><strong>Activity score</strong><br>${{meta.activity_score.toFixed(3)}}</div>
               <div><strong>Sequence local</strong><br>${{meta.seq_grad.toFixed(3)}}</div>
               <div><strong>Sequence global</strong><br>${{meta.attention.toFixed(3)}}</div>
               <div><strong>Structure local (all)</strong><br>${{meta.struct_grad.toFixed(3)}}</div>
@@ -2834,7 +2691,6 @@ def _build_structure_3d_html(analysis: dict[str, Any]) -> str | None:
           `rank: #${{meta.rank}}\\n` +
           `resi ${{atom.resi}} chain ${{atom.chain}}\\n` +
           `combined abs: ${{meta.score.toFixed(3)}}\\n` +
-          `combined signed: ${{meta.combined_signed.toFixed(3)}}\\n` +
           `sequence GxI: ${{meta.seq_grad.toFixed(3)}}\\n` +
           `structure GxI: ${{meta.struct_grad.toFixed(3)}}\\n` +
           `kernel: ${{meta.kernel.toFixed(3)}}\\n` +
@@ -3081,7 +2937,6 @@ def save_analysis_bundle(
     base_dir.mkdir(parents=True, exist_ok=True)
 
     seq_plot_path = base_dir / "sequence_analysis.png"
-    kernel_distmap_path = base_dir / "kernel_distmap.png"
     residues_path = base_dir / "residues.csv"
     top_residues_path = base_dir / "top_residues.csv"
     activity_sites_path = base_dir / "activity_site_candidates.csv"
@@ -3094,20 +2949,11 @@ def save_analysis_bundle(
     _log_runtime_step(log_runtime, protein_id, go_term, "save_sequence_plot", time.perf_counter() - step_start)
 
     step_start = time.perf_counter()
-    plot_kernel_distmap_analysis(analysis, save_path=kernel_distmap_path)
-    _log_runtime_step(log_runtime, protein_id, go_term, "save_distmap_plot", time.perf_counter() - step_start)
-
-    step_start = time.perf_counter()
     analysis["residue_table"].to_csv(residues_path, index=False)
     analysis["top_residues"].to_csv(top_residues_path, index=False)
     analysis["activity_site_candidates"].to_csv(activity_sites_path, index=False)
     analysis["kernel_windows"].to_csv(kernel_windows_path, index=False)
     _log_runtime_step(log_runtime, protein_id, go_term, "save_csv_tables", time.perf_counter() - step_start)
-
-    step_start = time.perf_counter()
-    kernel_gradinput_path = base_dir / "kernel_gradinput.npy"
-    np.save(kernel_gradinput_path, analysis["kernel_gradinput_matrix"])
-    _log_runtime_step(log_runtime, protein_id, go_term, "save_kernel_gradinput", time.perf_counter() - step_start)
 
     step_start = time.perf_counter()
     fig3d = build_structure_3d_figure(analysis)
@@ -3132,7 +2978,6 @@ def save_analysis_bundle(
         "activity_site_candidates_csv": str(activity_sites_path),
         "top_kernel_windows_csv": str(kernel_windows_path),
         "sequence_plot_png": str(seq_plot_path),
-        "kernel_distmap_png": str(kernel_distmap_path),
         "structure_html": str(structure_html_path) if fig3d is not None else None,
         "timings_s": analysis.get("timings_s", {}),
     }
@@ -3152,7 +2997,6 @@ def save_analysis_bundle(
     return {
         "output_dir": str(base_dir),
         "sequence_plot_png": str(seq_plot_path),
-        "kernel_distmap_png": str(kernel_distmap_path),
         "residues_csv": str(residues_path),
         "top_residues_csv": str(top_residues_path),
         "activity_site_candidates_csv": str(activity_sites_path),

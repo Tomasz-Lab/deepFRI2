@@ -18,8 +18,8 @@ params/esm2_t33_650M_UR50D/
 # Inference outputs
 results/
 
-# Test outputs
-tests/output/
+# Internal test and benchmarking scripts, not part of the release
+tests/
 
 # OS / editor
 .DS_Store
