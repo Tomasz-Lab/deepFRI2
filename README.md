@@ -14,7 +14,7 @@ Like its predecessor, deepFRI2 operates in two complementary modes: sequence-bas
 
 While maintaining similar input and output formats, the model architecture has been completely redesigned to incorporate recent advances in the field, particularly the use of protein language models as powerful representations of protein sequences. It consists of two submodules: sequence analyzer (utilizing ESM embeddings and lightweight attention pooling) and structural prober (processing distograms with shallow convolutional network). Signals from both models are merged using an ESM-conditioned gating mechanism. deepFRI2 outputs sequence-, structure-, and fusion-based predictions for each ontology (MF, CC, BP). The architecture is intentionally simple yet robust, enabling accurate functional annotation while maintaining high scalability and interpretability.
 
-![deepFRI2 pipeline](diagram.png)
+![deepFRI2 workflow](deepFRI2_workflow.png)
 
 ## Installation
 
@@ -106,9 +106,9 @@ For a quick overview of predicted functions, please take a look at the `pred_pro
 
 ## Interpretability
 
-Like its predecessor ([deepFRI](https://www.nature.com/articles/s41467-021-23303-9)), deepFRI2 allows for residue-level identification of functionally relevant residues. For a given protein–GO term pair, the model produces a report with sequence- and structure-based analyses. Importantly, it also provides GO term-specific calibration curves to help users assess the reliability of the functional prediction and, in turn, how much to trust the identified residues.
+Similarly to deepFRI, deepFRI2 allows for residue-level identification of functionally relevant residues. For a given protein–GO term pair, the model produces a report with sequence- and structure-based analyses. Importantly, it also provides GO term-specific calibration curves to help users assess the reliability of the functional prediction and, in turn, how much to trust the identified residues.
 
-### Running it
+### Generating the report
 
 Reports are generated through a separate entry point that first predicts protein function and then explains the predictions. It requires structures, since the structural part is computed from coordinates. To explain specific protein and GO term pairs, list them in a CSV or TSV with `protein_id` and `go_term` columns:
 
@@ -135,6 +135,8 @@ One folder per protein and GO term, `<output_dir>/<protein>/<GO_id>/`:
 
 ### Reading the report
 
+#### Residue-level view
+
 In `sequence_analysis.png` the figure header gives the fusion, sequence and structure probabilities and the gate. The panels:
 
 - **Confidence estimation** — precision and recall at every threshold for this particular term, on the evaluation and test splits, since a score of 0.4 can be strong evidence for a rare term and weak for a common one. Shown only when a calibration file is present under `params/<ontology>/`.
@@ -142,13 +144,17 @@ In `sequence_analysis.png` the figure header gives the fusion, sequence and stru
 - **Structure signal** — the left panel shows the structural similarity map in its lower triangle and the residue–residue attribution in its upper triangle, so a contact that mattered can be read against the contact that exists. The right panel shows which windows the kernels responded to.
 - **Combined signal** — the gate merges the two branch signals into the combined influence (bars), from which the activity score (line) is derived. The merge is multiplicative, so both drop wherever either branch provides little or no signal.
 
-### Reading the 3D view
+![Sequence analysis](sequence_analysis.png)
+
+#### 3D structure view
 
 `structure_analysis.html` is self-contained and opens in any browser. It shows the structure alongside a per-residue sequence track and a side panel with three controls:
 
 - **Colour residues by** selects the signal painted on both the structure and the track: `Sequence local`, `Structure local (all)`, `Structure local (top)` or `Activity score` (default). Values are normalized from 0 (inactive) to 1 (most active), and the panel states what each signal measures. Comparing the sequence and structure colourings shows whether the two branches agree on a site.
 - **Pinned residues** collects residues clicked on the ribbon, on an atom or in the sequence track, and lists their attribution values for this GO term. `Clear` empties the list.
 - **Activity-site candidates** lists the `AS` segments of `activity_site_candidates.csv`, each with a `Focus` button that centres the view on it.
+
+![Structure analysis](structure_analysis.png)
 
 ## Runtime
 
