@@ -513,7 +513,7 @@ class StructuralProber(nn.Module):
         # ---------------- top-K preparation ---------------- #
         need_topk = any(f in features for f in (
             "topk_mean", "topk_std", "argmax_r", "argmax_c",
-            "soft_x", "soft_y", "sigma_x", "sigma_y", "rho", "period",
+            "soft_x", "soft_y", "sigma_x", "sigma_y", "rho", "freq_amp_raw",
             "freq", "freq_amp"
         ))
 
@@ -555,8 +555,8 @@ class StructuralProber(nn.Module):
         else:
             x_soft = y_soft = sigma_x = sigma_y = rho_xy = None
 
-        # ---------------- periodicity & leading frequency ---------------- #
-        if any(f in features for f in ("period", "freq", "freq_amp")):
+        # ----------------- leading frequency & amplitude ----------------- #
+        if any(f in features for f in ("freq_amp_raw", "freq", "freq_amp")):
             mean_valid = (scores_flat * valid).sum(dim=1, keepdim=True) / counts[:, None]
             sig = (scores_flat - mean_valid) * valid
 
@@ -578,8 +578,8 @@ class StructuralProber(nn.Module):
             amp_norm = torch.where(no_signal, torch.zeros_like(amp),
                                    amp / (fft_mag.sum(dim=1) + 1e-6))
 
-            # legacy "period" feature for compatibility
-            periodicity = amp / (fft_mag.sum(dim=1) + 1e-6)
+            # unguarded variant of freq_amp, kept so checkpoints keep their input layout
+            amp_norm_raw = amp / (fft_mag.sum(dim=1) + 1e-6)
 
         # ---------------- scalar statistics ---------------- #
         for name in features:
@@ -607,8 +607,8 @@ class StructuralProber(nn.Module):
                 feats.append(sigma_y)
             elif name == "rho" and rho_xy is not None:
                 feats.append(rho_xy)
-            elif name == "period":
-                feats.append(periodicity)
+            elif name == "freq_amp_raw":
+                feats.append(amp_norm_raw)
             elif name == "freq":
                 feats.append(freq)        # leading frequency (cycles per residue)
             elif name == "freq_amp":
@@ -1184,7 +1184,7 @@ def build_deepfri2_model(
     diag_stride=4,
     anti_stride=4,
     diag_feats=("max", "mean", "topk_mean", "count", "argmax_r", "topk_std",
-                "soft_x", "sigma_x", "period", "freq", "freq_amp"),
+                "soft_x", "sigma_x", "freq_amp_raw", "freq", "freq_amp"),
     anti_feats=("max", "mean", "topk_mean", "count", "argmax_r", "argmax_c", "topk_std",
                 "soft_x", "soft_y", "sigma_x", "sigma_y", "rho"),
     peak_thresh=0.5,
